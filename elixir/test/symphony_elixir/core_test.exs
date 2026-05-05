@@ -17,6 +17,7 @@ defmodule SymphonyElixir.CoreTest do
     assert config.tracker.terminal_states == ["Closed", "Cancelled", "Canceled", "Duplicate", "Done"]
     assert config.tracker.assignee == nil
     assert config.agent.max_turns == 20
+    assert config.agent.handoff_state == nil
 
     write_workflow_file!(Workflow.workflow_file_path(), poll_interval_ms: "invalid")
 
@@ -36,6 +37,13 @@ defmodule SymphonyElixir.CoreTest do
 
     write_workflow_file!(Workflow.workflow_file_path(), max_turns: 5)
     assert Config.settings!().agent.max_turns == 5
+
+    write_workflow_file!(Workflow.workflow_file_path(), handoff_state: "In Review")
+    assert Config.settings!().agent.handoff_state == "In Review"
+
+    write_workflow_file!(Workflow.workflow_file_path(), handoff_state: "")
+    assert {:error, {:invalid_workflow_config, message}} = Config.validate!()
+    assert message =~ "agent.handoff_state"
 
     write_workflow_file!(Workflow.workflow_file_path(), tracker_active_states: "Todo,  Review,")
     assert {:error, {:invalid_workflow_config, message}} = Config.validate!()
@@ -1365,6 +1373,131 @@ defmodule SymphonyElixir.CoreTest do
     end
   end
 
+  test "agent runner moves an active issue to configured handoff state instead of continuing" do
+    test_root =
+      Path.join(
+        System.tmp_dir!(),
+        "symphony-elixir-agent-runner-handoff-#{System.unique_integer([:positive])}"
+      )
+
+    try do
+      workspace_root = Path.join(test_root, "workspaces")
+      codex_binary = Path.join(test_root, "fake-codex")
+      trace_file = Path.join(test_root, "codex.trace")
+
+      File.mkdir_p!(test_root)
+      write_two_turn_fake_codex!(codex_binary, trace_file)
+
+      write_workflow_file!(Workflow.workflow_file_path(),
+        workspace_root: workspace_root,
+        codex_command: "#{codex_binary} app-server",
+        max_turns: 3,
+        handoff_state: "In Review"
+      )
+
+      parent = self()
+
+      state_fetcher = fn [_issue_id] ->
+        send(parent, :issue_state_fetch)
+
+        {:ok,
+         [
+           %Issue{
+             id: "issue-handoff",
+             identifier: "MT-250",
+             title: "Handoff after one turn",
+             description: "Still active after first turn",
+             state: "In Progress"
+           }
+         ]}
+      end
+
+      state_updater = fn issue_id, state_name ->
+        send(parent, {:issue_state_update, issue_id, state_name})
+        :ok
+      end
+
+      issue = %Issue{
+        id: "issue-handoff",
+        identifier: "MT-250",
+        title: "Handoff after one turn",
+        description: "Still active after first turn",
+        state: "In Progress",
+        url: "https://example.org/issues/MT-250",
+        labels: []
+      }
+
+      assert :ok =
+               AgentRunner.run(issue, nil,
+                 issue_state_fetcher: state_fetcher,
+                 issue_state_updater: state_updater
+               )
+
+      assert_receive :issue_state_fetch
+      assert_receive {:issue_state_update, "issue-handoff", "In Review"}
+      assert count_turn_starts(trace_file) == 1
+    after
+      File.rm_rf(test_root)
+    end
+  end
+
+  test "agent runner surfaces configured handoff state update failures" do
+    test_root =
+      Path.join(
+        System.tmp_dir!(),
+        "symphony-elixir-agent-runner-handoff-failure-#{System.unique_integer([:positive])}"
+      )
+
+    try do
+      workspace_root = Path.join(test_root, "workspaces")
+      codex_binary = Path.join(test_root, "fake-codex")
+      trace_file = Path.join(test_root, "codex.trace")
+
+      File.mkdir_p!(test_root)
+      write_two_turn_fake_codex!(codex_binary, trace_file)
+
+      write_workflow_file!(Workflow.workflow_file_path(),
+        workspace_root: workspace_root,
+        codex_command: "#{codex_binary} app-server",
+        handoff_state: "In Review"
+      )
+
+      state_fetcher = fn [_issue_id] ->
+        {:ok,
+         [
+           %Issue{
+             id: "issue-handoff-failure",
+             identifier: "MT-251",
+             title: "Surface handoff failures",
+             description: "Still active after first turn",
+             state: "In Progress"
+           }
+         ]}
+      end
+
+      state_updater = fn _issue_id, _state_name -> {:error, :boom} end
+
+      issue = %Issue{
+        id: "issue-handoff-failure",
+        identifier: "MT-251",
+        title: "Surface handoff failures",
+        description: "Still active after first turn",
+        state: "In Progress",
+        url: "https://example.org/issues/MT-251",
+        labels: []
+      }
+
+      assert_raise RuntimeError, ~r/handoff_state_update_failed/, fn ->
+        AgentRunner.run(issue, nil,
+          issue_state_fetcher: state_fetcher,
+          issue_state_updater: state_updater
+        )
+      end
+    after
+      File.rm_rf(test_root)
+    end
+  end
+
   test "agent runner stops continuing once agent.max_turns is reached" do
     test_root =
       Path.join(
@@ -1815,5 +1948,45 @@ defmodule SymphonyElixir.CoreTest do
     after
       File.rm_rf(test_root)
     end
+  end
+
+  defp write_two_turn_fake_codex!(codex_binary, trace_file) do
+    File.write!(codex_binary, """
+    #!/bin/sh
+    trace_file="#{trace_file}"
+    count=0
+
+    while IFS= read -r line; do
+      count=$((count + 1))
+      printf 'JSON:%s\\n' "$line" >> "$trace_file"
+      case "$count" in
+        1)
+          printf '%s\\n' '{"id":1,"result":{}}'
+          ;;
+        2)
+          ;;
+        3)
+          printf '%s\\n' '{"id":2,"result":{"thread":{"id":"thread-handoff"}}}'
+          ;;
+        4)
+          printf '%s\\n' '{"id":3,"result":{"turn":{"id":"turn-handoff-1"}}}'
+          printf '%s\\n' '{"method":"turn/completed"}'
+          ;;
+        5)
+          printf '%s\\n' '{"id":3,"result":{"turn":{"id":"turn-handoff-2"}}}'
+          printf '%s\\n' '{"method":"turn/completed"}'
+          ;;
+      esac
+    done
+    """)
+
+    File.chmod!(codex_binary, 0o755)
+  end
+
+  defp count_turn_starts(trace_file) do
+    trace_file
+    |> File.read!()
+    |> String.split("\n", trim: true)
+    |> Enum.count(&String.contains?(&1, "\"method\":\"turn/start\""))
   end
 end

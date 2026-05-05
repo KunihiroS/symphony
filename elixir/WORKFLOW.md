@@ -90,6 +90,9 @@ The agent should be able to talk to Linear, either via a configured Linear MCP s
   current issue as `related`, and use `blockedBy` when the follow-up depends on
   the current issue.
 - Move status only when the matching quality bar is met.
+- If `agent.handoff_state` is configured in the workflow front matter, Symphony owns the post-run
+  transition to that state after a successful Codex turn. In that mode, do not spend a separate
+  status-only Linear update turn unless the issue instructions explicitly require the agent to do it.
 - Operate autonomously end-to-end unless blocked by missing requirements, secrets, or permissions.
 - Use the blocked-access escape hatch only for true external blockers (missing required tools/auth) after exhausting documented fallbacks.
 

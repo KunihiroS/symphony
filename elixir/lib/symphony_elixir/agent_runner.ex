@@ -79,17 +79,38 @@ defmodule SymphonyElixir.AgentRunner do
   defp run_codex_turns(workspace, issue, codex_update_recipient, opts, worker_host) do
     max_turns = Keyword.get(opts, :max_turns, Config.settings!().agent.max_turns)
     issue_state_fetcher = Keyword.get(opts, :issue_state_fetcher, &Tracker.fetch_issue_states_by_ids/1)
+    issue_state_updater = Keyword.get(opts, :issue_state_updater, &Tracker.update_issue_state/2)
 
     with {:ok, session} <- AppServer.start_session(workspace, worker_host: worker_host) do
       try do
-        do_run_codex_turns(session, workspace, issue, codex_update_recipient, opts, issue_state_fetcher, 1, max_turns)
+        do_run_codex_turns(
+          session,
+          workspace,
+          issue,
+          codex_update_recipient,
+          opts,
+          issue_state_fetcher,
+          issue_state_updater,
+          1,
+          max_turns
+        )
       after
         AppServer.stop_session(session)
       end
     end
   end
 
-  defp do_run_codex_turns(app_session, workspace, issue, codex_update_recipient, opts, issue_state_fetcher, turn_number, max_turns) do
+  defp do_run_codex_turns(
+         app_session,
+         workspace,
+         issue,
+         codex_update_recipient,
+         opts,
+         issue_state_fetcher,
+         issue_state_updater,
+         turn_number,
+         max_turns
+       ) do
     prompt = build_turn_prompt(issue, opts, turn_number, max_turns)
 
     with {:ok, turn_session} <-
@@ -102,24 +123,18 @@ defmodule SymphonyElixir.AgentRunner do
       Logger.info("Completed agent run for #{issue_context(issue)} session_id=#{turn_session[:session_id]} workspace=#{workspace} turn=#{turn_number}/#{max_turns}")
 
       case continue_with_issue?(issue, issue_state_fetcher) do
-        {:continue, refreshed_issue} when turn_number < max_turns ->
-          Logger.info("Continuing agent run for #{issue_context(refreshed_issue)} after normal turn completion turn=#{turn_number}/#{max_turns}")
-
-          do_run_codex_turns(
+        {:continue, refreshed_issue} ->
+          handle_active_issue_after_turn(
             app_session,
             workspace,
             refreshed_issue,
             codex_update_recipient,
             opts,
             issue_state_fetcher,
-            turn_number + 1,
+            issue_state_updater,
+            turn_number,
             max_turns
           )
-
-        {:continue, refreshed_issue} ->
-          Logger.info("Reached agent.max_turns for #{issue_context(refreshed_issue)} with issue still active; returning control to orchestrator")
-
-          :ok
 
         {:done, _refreshed_issue} ->
           :ok
@@ -127,6 +142,102 @@ defmodule SymphonyElixir.AgentRunner do
         {:error, reason} ->
           {:error, reason}
       end
+    end
+  end
+
+  defp handle_active_issue_after_turn(
+         app_session,
+         workspace,
+         refreshed_issue,
+         codex_update_recipient,
+         opts,
+         issue_state_fetcher,
+         issue_state_updater,
+         turn_number,
+         max_turns
+       ) do
+    case handoff_active_issue(refreshed_issue, issue_state_updater) do
+      :ok ->
+        :ok
+
+      :not_configured ->
+        continue_or_stop_at_max_turns(
+          app_session,
+          workspace,
+          refreshed_issue,
+          codex_update_recipient,
+          opts,
+          issue_state_fetcher,
+          issue_state_updater,
+          turn_number,
+          max_turns
+        )
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp continue_or_stop_at_max_turns(
+         app_session,
+         workspace,
+         refreshed_issue,
+         codex_update_recipient,
+         opts,
+         issue_state_fetcher,
+         issue_state_updater,
+         turn_number,
+         max_turns
+       ) do
+    if turn_number < max_turns do
+      Logger.info("Continuing agent run for #{issue_context(refreshed_issue)} after normal turn completion turn=#{turn_number}/#{max_turns}")
+
+      do_run_codex_turns(
+        app_session,
+        workspace,
+        refreshed_issue,
+        codex_update_recipient,
+        opts,
+        issue_state_fetcher,
+        issue_state_updater,
+        turn_number + 1,
+        max_turns
+      )
+    else
+      Logger.info("Reached agent.max_turns for #{issue_context(refreshed_issue)} with issue still active; returning control to orchestrator")
+
+      :ok
+    end
+  end
+
+  defp handoff_active_issue(refreshed_issue, issue_state_updater) do
+    case configured_handoff_state() do
+      nil ->
+        :not_configured
+
+      handoff_state ->
+        Logger.info("Moving #{issue_context(refreshed_issue)} to handoff_state=#{handoff_state}")
+
+        case issue_state_updater.(refreshed_issue.id, handoff_state) do
+          :ok ->
+            :ok
+
+          {:error, reason} ->
+            {:error, {:handoff_state_update_failed, refreshed_issue.id, handoff_state, reason}}
+        end
+    end
+  end
+
+  defp configured_handoff_state do
+    case Config.settings!().agent.handoff_state do
+      value when is_binary(value) ->
+        case String.trim(value) do
+          "" -> nil
+          trimmed -> trimmed
+        end
+
+      _ ->
+        nil
     end
   end
 

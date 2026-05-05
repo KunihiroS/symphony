@@ -98,6 +98,7 @@ hooks:
 agent:
   max_concurrent_agents: 10
   max_turns: 20
+  handoff_state: Human Review
 codex:
   command: codex app-server
 ---
@@ -121,6 +122,9 @@ Notes:
   Symphony validation.
 - `agent.max_turns` caps how many back-to-back Codex turns Symphony will run in a single agent
   invocation when a turn completes normally but the issue is still in an active state. Default: `20`.
+- `agent.handoff_state` is optional. When set, Symphony moves an issue that is still active after a
+  successful Codex turn to that state itself, without asking Codex to spend another Linear tool
+  round. Leave it unset to preserve the older continue-until-inactive behavior.
 - If the Markdown body is blank, Symphony uses a default prompt template that includes the issue
   identifier, title, and body.
 - Use `hooks.after_create` to bootstrap a fresh workspace. For a Git-backed repo, you can run
